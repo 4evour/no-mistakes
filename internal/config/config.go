@@ -475,7 +475,7 @@ type RepoConfig struct {
 	// remove the maintainer's protection from its own fixes.
 	ProtectedPaths []string `yaml:"protected_paths"`
 	// AllowRepoCommands opts in to honoring the code-executing selection
-	// fields (commands.{prepare,test,lint,format} and agent) from a contributor's
+	// fields (commands.* and agent) from a contributor's
 	// pushed branch instead of the trusted default-branch copy. It is read
 	// ONLY from the trusted default-branch copy of .no-mistakes.yaml (never
 	// the pushed SHA), so a contributor cannot self-enable. Default false:
@@ -527,7 +527,7 @@ type RepoConfig struct {
 	// A gate executes shell on the daemon host, so it is honored ONLY from the
 	// trusted default-branch copy of .no-mistakes.yaml (see
 	// EffectiveRepoConfig), regardless of
-	// allow_repo_commands: unlike commands.{test,lint,format}, which a
+	// allow_repo_commands: unlike commands.*, which a
 	// maintainer can opt into reading from a pushed branch because they only
 	// re-run that branch's own suite, a gate defines what validating the branch
 	// MEANS, and a contributor must not author the check that clears them.
@@ -827,10 +827,11 @@ func (c *RepoConfig) UnmarshalYAML(value *yaml.Node) error {
 
 // Commands holds optional per-repo command overrides.
 type Commands struct {
-	Prepare string `yaml:"prepare"`
-	Lint    string `yaml:"lint"`
-	Test    string `yaml:"test"`
-	Format  string `yaml:"format"`
+	Prepare     string `yaml:"prepare"`
+	Lint        string `yaml:"lint"`
+	Test        string `yaml:"test"`
+	Format      string `yaml:"format"`
+	FormatFiles string `yaml:"format_files,omitempty" json:",omitempty"`
 }
 
 // AutoFixRaw is the YAML representation of auto-fix config.
@@ -849,9 +850,10 @@ type AutoFixRaw struct {
 // CIRaw is the YAML representation of CI-step settings.
 // Pointer fields distinguish "not set" (nil) from "set to 0" (disabled).
 type CIRaw struct {
-	RequiredReviews     []string `yaml:"required_reviews"`
-	RequiredReviewAppID *int64   `yaml:"required_review_app_id"`
-	RequiredReviewBotID *string  `yaml:"required_review_bot_id"`
+	RequiredReviews       []string                   `yaml:"required_reviews"`
+	RequiredReviewAppID   *int64                     `yaml:"required_review_app_id"`
+	RequiredReviewBotID   *string                    `yaml:"required_review_bot_id"`
+	CopilotReviewRequests *copilotReviewRequestLimit `yaml:"copilot_review_requests,omitempty"`
 
 	RerunTransient *int `yaml:"rerun_transient"`
 	// RevalidateRepairs is a pointer so an explicit `false` in a repository's
@@ -889,6 +891,8 @@ type CI struct {
 	ReportOnlyChecks []string
 	// RequiredReviews names external reviewers whose completion gates readiness.
 	RequiredReviews []string
+	// CopilotReviewRequests caps automatic requests per GitHub.com PR.
+	CopilotReviewRequests int
 	// RequiredReviewAppID pins the host-local CodeRabbit GitHub App identity (GHES only).
 	RequiredReviewAppID int64
 	// RequiredReviewBotID pins the CodeRabbit account identity on GitLab.
@@ -1980,6 +1984,7 @@ auto_fix:
 # default branch overrides this value.
 ci:
   rerun_transient: 0
+  copilot_review_requests: 0
   # Optional external review completion gate; repository reference owns support.
   required_reviews: []
   # Whether EVERY CI repair must re-pass the whole pipeline before it is
@@ -3670,8 +3675,8 @@ func validatePathInstructionGlob(pattern string) error {
 // EffectiveRepoConfig returns the repo config that should drive the pipeline
 // given a pushed-branch copy and the trusted default-branch copy.
 //
-// The code-executing selection fields - Commands (run verbatim via sh -c on
-// the daemon host) and Agent/Agents (select which processes launch with the
+// The code-executing selection fields - Commands (run on the daemon host)
+// and Agent/Agents (select which processes launch with the
 // maintainer's credentials, including fallback lists and acp: targets) - are
 // taken only from the trusted copy when it is present, so a contributor's
 // pushed branch cannot inject shell or pick an agent. Document (the
@@ -4292,9 +4297,10 @@ func autoFixDefaults() AutoFix {
 // behavior, so it is opted into rather than paid for by default.
 func ciDefaults() CI {
 	return CI{
-		RerunTransient:    DefaultCIRerunTransient,
-		RevalidateRepairs: DefaultCIRevalidateRepairs,
-		ReviewBotComments: DefaultCIReviewBotComments,
+		CopilotReviewRequests: 0,
+		RerunTransient:        DefaultCIRerunTransient,
+		RevalidateRepairs:     DefaultCIRevalidateRepairs,
+		ReviewBotComments:     DefaultCIReviewBotComments,
 	}
 }
 
@@ -4332,6 +4338,9 @@ func validateRebaseRaw(r RebaseRaw) error {
 func applyCIOverrides(dst *CI, src *CIRaw) {
 	if src.RequiredReviews != nil {
 		dst.RequiredReviews = append([]string{}, src.RequiredReviews...)
+	}
+	if src.CopilotReviewRequests != nil {
+		dst.CopilotReviewRequests = int(*src.CopilotReviewRequests)
 	}
 	if src.RequiredReviewAppID != nil {
 		dst.RequiredReviewAppID = *src.RequiredReviewAppID
