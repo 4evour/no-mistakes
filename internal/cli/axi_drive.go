@@ -157,7 +157,7 @@ func qualifyOutcome(word string, rv runView) string {
 
 func newAxiRunCmd() *cobra.Command {
 	var autoYes bool
-	var skipValue string
+	var skipValues []string
 	var intent, intentFile string
 	var launchNonce string
 	var validationGeneration string
@@ -263,7 +263,7 @@ func newAxiRunCmd() *cobra.Command {
 			return trackAxiSurface("axi-run", "/axi/run", telemetry.Fields{
 				"auto_yes":          autoYes,
 				"has_intent":        strings.TrimSpace(resolvedIntent) != "",
-				"has_skip":          strings.TrimSpace(skipValue) != "",
+				"has_skip":          strings.TrimSpace(strings.Join(skipValues, "")) != "",
 				"has_base_branch":   strings.TrimSpace(baseBranch) != "",
 				"has_launch_nonce":  launchNonce != "",
 				"no_publish_intent": noPublishIntent,
@@ -271,7 +271,7 @@ func newAxiRunCmd() *cobra.Command {
 				"has_pr_title":      prText.Title != "",
 				"has_pr_body":       prText.Body != "",
 			}, func() error {
-				skipSteps, err := parseSkipSteps(skipValue)
+				skipSteps, err := parseSkipValues(skipValues)
 				if err != nil {
 					return emitError(cmd, 2, err.Error(),
 						"Valid steps: intent, rebase, review, test, document, lint, push, pr, ci")
@@ -285,7 +285,7 @@ func newAxiRunCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVarP(&autoYes, "yes", "y", false, "auto-resolve eligible gates (fix findings, then accept) until a decision point or outcome; protected-path and Test unvalidated-work refusals require an explicit response, and an open review question requires `axi answer`")
-	cmd.Flags().StringVar(&skipValue, "skip", "", "comma-separated pipeline steps to skip")
+	cmd.Flags().StringArrayVar(&skipValues, "skip", nil, "comma-separated pipeline steps to skip; repeated flags are combined")
 	cmd.Flags().StringVar(&intent, "intent", "", "what the user set out to accomplish; '-' reads stdin to EOF (exclusive with --intent-file)")
 	cmd.Flags().StringVar(&intentFile, "intent-file", "", "read intent from this file, relative to the current directory (exclusive with --intent)")
 	cmd.Flags().StringVar(&launchNonce, "launch-nonce", "", "opaque nonce for a daemon-bound pre-drive launch receipt")
@@ -884,6 +884,20 @@ func triggerRun(ctx context.Context, env *axiEnv, branch string, skipSteps []typ
 	return triggerRunWithPRText(ctx, env, branch, skipSteps, intent, baseBranch, omitIntent, planID, closesIssues, db.RunPRText{}, profiles...)
 }
 
+// requireGateObjectAvailability makes sure a partial clone can supply every
+// object the gate push needs before either path mutates the gate or registers
+// a run. A promisor failure therefore refuses cleanly with recovery guidance.
+func requireGateObjectAvailability(ctx context.Context, branch, head string) error {
+	if err := git.PrefetchMissingObjects(ctx, ".", head); err != nil {
+		var missing *git.MissingObjectsError
+		if errors.As(err, &missing) {
+			return fmt.Errorf("refuse push %q to gate: %w\nThe gate was not changed and no run was registered.", branch, err)
+		}
+		return fmt.Errorf("check objects for gate push %q: %w", branch, err)
+	}
+	return nil
+}
+
 // triggerRunWithPRText is triggerRun carrying caller-supplied PR text on the
 // push and on the rerun fallback.
 func triggerRunWithPRText(ctx context.Context, env *axiEnv, branch string, skipSteps []types.StepName, intent, baseBranch string, omitIntent bool, planID string, closesIssues []string, prText db.RunPRText, profiles ...agentcfg.RunSelection) (string, error) {
@@ -944,6 +958,9 @@ func triggerRunWithPRText(ctx context.Context, env *axiEnv, branch string, skipS
 		if err != nil {
 			priorRunIDs = nil
 		}
+	}
+	if err := requireGateObjectAvailability(ctx, branch, submissionHead); err != nil {
+		return "", err
 	}
 	if _, err := verificationplan.Resolve(env.p.RunInputsDir(), planID, env.repo.ID, branch, submissionHead); err != nil {
 		return "", err
@@ -1143,6 +1160,9 @@ func triggerProofRun(ctx context.Context, env *axiEnv, branch, headSHA string, s
 	}
 	if opt := formatOmitIntentPushOption(omitIntent); opt != "" {
 		pushOptions = append(pushOptions, opt)
+	}
+	if err := requireGateObjectAvailability(ctx, branch, headSHA); err != nil {
+		return nil, err
 	}
 	if state := freshRunBranchOwnershipState(ctx, env); state != nil {
 		return nil, &branchOwnershipError{state: *state}
